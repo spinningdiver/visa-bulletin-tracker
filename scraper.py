@@ -157,24 +157,70 @@ class TemporarilyUnavailable(Exception):
     """这一轮查不了，下一轮再试。与解析失败区分开：后者说明 PDF 结构变了，需要人处理。"""
 
 
+FRAGOMEN_INDEX = "https://www.fragomen.com/insights/index.html"
+OFFICIAL_PDF_RE = r"https://travel\.state\.gov/content/dam/visas/Bulletins/[^\"'<>\s]*{name}_?{year}[^\"'<>\s]*\.pdf"
+
+
+def discover_pdf_url(ym: str, session: requests.Session) -> str | None:
+    """PDF 改名时，从 Fragomen 的公告解读里找官方 PDF 链接。
+
+    2026-12 的 PDF 从 visabulletin_December2026.pdf 改成了 ..._vF.pdf，旧地址 404。
+    Fragomen 每期解读都直接链接国务院的 PDF，且不设人机验证。只采信
+    travel.state.gov 上的链接 —— 数据仍然取自官方 PDF，Fragomen 只负责指路。
+    """
+    year, month = map(int, ym.split("-"))
+    name = calendar.month_name[month]
+    try:
+        index = session.get(FRAGOMEN_INDEX, headers={"User-Agent": UA}, timeout=30).text
+        slug = f"{name.lower()}-{year}-visa-bulletin"
+        article = next((h for h in re.findall(r'href="([^"]+)"', index) if slug in h), None)
+        if not article:
+            return None
+        if article.startswith("/"):
+            article = "https://www.fragomen.com" + article
+        html = session.get(article, headers={"User-Agent": UA}, timeout=30).text
+        m = re.search(OFFICIAL_PDF_RE.format(name=name, year=year), html, re.I)
+        return m.group(0) if m else None
+    except requests.RequestException:
+        return None
+
+
 def fetch_bulletin(ym: str, session: requests.Session) -> dict | None:
     """取某月公告。尚未发布返回 None；暂时访问不到抛 TemporarilyUnavailable；
-    其他失败（含解析失败）抛普通异常。"""
+    其他失败（含解析失败）抛普通异常。
+
+    依次尝试：惯用文件名 → 加 _vF 的文件名 → Fragomen 解读里给出的官方链接。
+    """
     pdf_url, page_url = month_urls(ym)
-    try:
-        resp = session.get(pdf_url, headers={"User-Agent": UA}, timeout=60)
-    except (requests.ConnectionError, requests.Timeout) as exc:
-        raise TemporarilyUnavailable(f"{type(exc).__name__}: {exc}") from exc
-    if resp.status_code == 404:
-        return None
-    # 2026-11-01、11-02 两天，尚未发布的 12 月 PDF 对 GitHub 服务器返回 403 而不是 404，
-    # 次日自行恢复 —— 多半是 Cloudflare 临时拦截了数据中心 IP。限流与服务器错误同理
-    if resp.status_code in (403, 429) or resp.status_code >= 500:
-        raise TemporarilyUnavailable(f"HTTP {resp.status_code}")
-    resp.raise_for_status()
-    if not resp.content.startswith(b"%PDF"):
-        raise ValueError(f"{pdf_url} 返回的不是 PDF")
-    return {"month": ym, "pdf": pdf_url, "page": page_url, "charts": parse_pdf(resp.content)}
+    candidates = [pdf_url, pdf_url.replace(".pdf", "_vF.pdf")]
+    blocked = None
+    tried_discovery = False
+    while candidates:
+        url = candidates.pop(0)
+        try:
+            resp = session.get(url, headers={"User-Agent": UA}, timeout=60)
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            blocked = f"{type(exc).__name__}: {exc}"
+            continue
+        # 2026-11 起 GitHub 服务器访问 travel.state.gov 一律 403（Cloudflare 拦截数据中心 IP）。
+        # 限流与服务器错误同理，都算「这一轮访问不到」
+        if resp.status_code in (403, 429) or resp.status_code >= 500:
+            blocked = f"HTTP {resp.status_code}"
+            continue
+        if resp.status_code == 404:
+            if not candidates and not tried_discovery:
+                tried_discovery = True
+                found = discover_pdf_url(ym, session)
+                if found and found not in (pdf_url, pdf_url.replace(".pdf", "_vF.pdf")):
+                    candidates.append(found)
+            continue
+        resp.raise_for_status()
+        if not resp.content.startswith(b"%PDF"):
+            raise ValueError(f"{url} 返回的不是 PDF")
+        return {"month": ym, "pdf": url, "page": page_url, "charts": parse_pdf(resp.content)}
+    if blocked:
+        raise TemporarilyUnavailable(blocked)
+    return None
 
 
 USCIS_RE = re.compile(
