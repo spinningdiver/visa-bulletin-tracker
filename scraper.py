@@ -185,6 +185,25 @@ def discover_pdf_url(ym: str, session: requests.Session) -> str | None:
         return None
 
 
+MURTHY_INDEX = "https://www.murthy.com/visa-bulletin/"
+
+
+def murthy_published(ym: str, session: requests.Session) -> bool:
+    """Murthy Law 是否已发「December 2026 Visa Bulletin」解读。
+
+    实测 2026-11 公告官方发布当天它就跟进（12 月晚一两天），不设人机验证，
+    只用作「新公告已出」的信号，不取其中数据（只有裁定表、且是叙述体）。
+    标题必须完全一致，排除「… Visa Bulletin Predictions」之类的文章。
+    """
+    year, month = map(int, ym.split("-"))
+    title = f"{calendar.month_name[month]} {year} Visa Bulletin"
+    try:
+        html = session.get(MURTHY_INDEX, headers={"User-Agent": UA}, timeout=30).text
+    except requests.RequestException:
+        return False
+    return re.search(rf">\s*{title}\s*<", html, re.I) is not None
+
+
 def fetch_bulletin(ym: str, session: requests.Session) -> dict | None:
     """取某月公告。尚未发布返回 None；暂时访问不到抛 TemporarilyUnavailable；
     其他失败（含解析失败）抛普通异常。

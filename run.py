@@ -15,7 +15,16 @@ from pathlib import Path
 import requests
 
 import build
-from scraper import TemporarilyUnavailable, fetch_bulletin, fetch_uscis_charts, month_urls, parse_pdf
+from scraper import (
+    UA,
+    TemporarilyUnavailable,
+    discover_pdf_url,
+    fetch_bulletin,
+    fetch_uscis_charts,
+    month_urls,
+    murthy_published,
+    parse_pdf,
+)
 
 # 通知里的顺序，与网页标签一致（scraper.CHARTS 是 PDF 里的顺序，不能动）
 CHARTS = ("family_filing", "family_final", "employment_filing", "employment_final")
@@ -169,20 +178,15 @@ def main() -> int:
     bulletins = build.load_bulletins()
     first_run = not bulletins
     last = build.load_json("last_checked.json", {})
-    unreachable_since = last.get("unreachable_since")
     ym = add_month(bulletins[-1]["month"], 1) if bulletins else add_month(this_month, -1)
-    if ym > add_month(this_month, 1):
-        unreachable_since = None  # 下一期还不到该出的时候，这一轮无需访问，旧记录作废
     while ym <= add_month(this_month, 1):
         print(f"查询 {ym} 公告 … ", end="", flush=True)
         try:
             b = fetch_bulletin(ym, session)  # 解析失败直接抛异常，让 CI 亮红，不发布错数据
         except TemporarilyUnavailable as exc:
-            # 偶发的 403／超时下一轮自然重试；持续访问不到由第 5 步告警
-            print(f"暂时访问不到（{exc}），下一轮再试")
-            unreachable_since = unreachable_since or now.isoformat(timespec="seconds")
+            # 2026-11 起 GitHub 服务器一律 403。是否其实已发布，由第 2.5 步查第三方判断
+            print(f"访问不到（{exc}）")
             break
-        unreachable_since = None
         if b is None:
             print("尚未发布")
             break
@@ -209,6 +213,25 @@ def main() -> int:
     except Exception as exc:
         print(f"!! USCIS 用表抓取失败（沿用上次结果）：{type(exc).__name__}: {exc}"[:300])
 
+    # 2.5 下一期没取到时，看第三方是否显示它其实已发布。GitHub 服务器被国务院网站
+    #     拦截后，这是唯一的发现途径：发现了就开 Issue 提醒手动导入，每期只提醒一次
+    latest = bulletins[-1]["month"] if bulletins else ""
+    expected = add_month(latest, 1) if latest else this_month
+    pending = None
+    if expected <= add_month(this_month, 1):
+        signals = []
+        if murthy_published(expected, session):
+            signals.append("Murthy Law 已发布该期解读")
+        pdf_link = discover_pdf_url(expected, session)
+        if pdf_link:
+            signals.append("Fragomen 解读已给出官方 PDF 链接")
+        d = uscis.get(expected) or {}
+        if "family" in d and "employment" in d:
+            signals.append("USCIS 已公布该月 I-485 用表")
+        print(f"{expected} 第三方信号：{'；'.join(signals) or '无'}")
+        if signals:
+            pending = {"month": expected, "signals": signals, "pdf": pdf_link}
+
     # 3. 网页与存档
     build.render(bulletins, uscis, now.strftime("%Y-%m-%d %H:%M ET"))
     build.save_json(
@@ -219,7 +242,9 @@ def main() -> int:
             "checked_at": now.isoformat(timespec="seconds"),
             "latest": bulletins[-1]["month"] if bulletins else None,
             "new": [b["month"] for b in new_bulletins],
-            "unreachable_since": unreachable_since,
+            "pending": pending and pending["month"],
+            # 已为哪一期发过「需手动导入」提醒，避免一天四次重复开 Issue
+            "reminded": pending["month"] if pending else last.get("reminded"),
         },
     )
 
@@ -236,40 +261,62 @@ def main() -> int:
         if ci:
             write_changes_md(notify_new, prev, uscis, [] if notify_new else uscis_changed)
         print(f"\n>> 有更新：{'新公告 ' + notify_new['month'] if notify_new else ''} {'USCIS 用表 ' + ','.join(uscis_changed) if uscis_changed else ''}")
+    elif pending and pending["month"] != last.get("reminded"):
+        if ci:
+            write_reminder_md(pending)
+        print(f"\n>> {pending['month']} 公告已发布但未能自动取得，已写出导入提醒")
     else:
         print("\n无更新。")
 
-    # 5. 告警：退出码非零让 CI 亮红、GitHub 发失败邮件。
-    #    2026-11 的教训：12 月 PDF 换了地址（旧地址 404），而 GitHub 服务器又一直 403，
-    #    系统把两者都当成「还没发布／暂时访问不到」，悄无声息地错过了一整期。
-    alarms = []
-    latest = bulletins[-1]["month"] if bulletins else ""
-    # USCIS 只会给已发布的公告指定用表，它都公布了而我们还没有，说明公告确实出了却没取到
-    announced = [m for m, d in uscis.items() if m > latest and "family" in d and "employment" in d]
-    if announced:
-        alarms.append(
-            f"USCIS 已公布 {'、'.join(sorted(announced))} 的 I-485 用表，说明该期公告已发布，但没有取到。"
-            "多半是 PDF 地址规律变了，或 GitHub 服务器被国务院网站拦截。"
-            "可下载 PDF 后用 python run.py --import <PDF 路径> <YYYY-MM> 手动导入。"
-        )
-    if unreachable_since and now - datetime.fromisoformat(unreachable_since) > timedelta(days=2):
-        alarms.append(f"自 {unreachable_since} 起持续访问不到国务院公告 PDF（403／超时），已超过两天。")
-    if not bulletins or latest < this_month:
-        alarms.append(f"已到 {this_month}，仍未取到本月公告。请检查 PDF 地址规律是否变化。")
-    for a in alarms:
-        print(f"\n!! {a}")
-    return 1 if alarms else 0
+    # 5. 兜底告警：已到本月却连第三方信号都没有，说明发现机制本身失灵了。
+    #    有信号时提醒 Issue 已经发过，不再用失败邮件重复打扰
+    if (not bulletins or latest < this_month) and not pending:
+        print(f"\n!! 已到 {this_month}，既没取到本月公告，第三方也没有发布信号。请检查抓取与检测逻辑。")
+        return 1
+    return 0
+
+
+def write_reminder_md(p: dict) -> None:
+    """「新公告已发布、需手动导入」提醒，CI 用它开 Issue。第一行是标题。"""
+    _, page = month_urls(p["month"])
+    lines = [
+        f"{build.month_cn(p['month'])}排期已发布，需手动导入",
+        "",
+        "GitHub 的服务器被国务院网站拦截（403），无法自动下载官方 PDF，网页还停在上一期。"
+        f"以下第三方信号显示 {build.month_cn(p['month'])}公告已经发布：",
+        "",
+        *[f"- {s}" for s in p["signals"]],
+        "",
+        f"官方 PDF：{p['pdf']}" if p["pdf"] else "官方 PDF 链接暂未找到，需在公告原文页面上获取。",
+        f"公告原文：{page}",
+        "",
+        "导入方法：在 Claude 里说「导入 " + build.month_cn(p["month"]) + "排期」，"
+        "或在本地运行",
+        "",
+        "```bash",
+        f"python run.py --ci --import {p['pdf'] or '<PDF 路径或网址>'} {p['month']}",
+        "```",
+        "",
+        "导入后会照常更新网页，并另开一条排期更新的 Issue。",
+    ]
+    (build.DATA / "changes.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
 
 def import_pdf(args: list[str], now: datetime) -> dict:
-    """手动导入一份下载好的公告 PDF：--import <PDF 路径> <YYYY-MM> [PDF 网址]。
-    自动抓取失效时的后备，导入后照常比对、生成网页、写通知。"""
+    """手动导入公告 PDF：--import <PDF 路径或网址> <YYYY-MM> [PDF 网址]。
+    自动抓取失效时的后备（在本地电脑上运行，本地访问国务院网站不受拦截），
+    导入后照常比对、生成网页、写通知。"""
     if len(args) < 2 or not re.fullmatch(r"\d{4}-\d{2}", args[1]):
-        raise SystemExit("用法：python run.py [--ci] --import <PDF 路径> <YYYY-MM> [PDF 网址]")
+        raise SystemExit("用法：python run.py [--ci] --import <PDF 路径或网址> <YYYY-MM> [PDF 网址]")
     path, ym = args[0], args[1]
     pdf_default, page = month_urls(ym)
-    pdf_url = args[2] if len(args) > 2 and args[2].startswith("http") else pdf_default
-    data = Path(path).read_bytes()
+    if path.startswith("http"):
+        resp = requests.get(path, headers={"User-Agent": UA}, timeout=60)
+        resp.raise_for_status()
+        data, pdf_url = resp.content, path
+    else:
+        data = Path(path).read_bytes()
+        pdf_url = args[2] if len(args) > 2 and args[2].startswith("http") else pdf_default
     if not data.startswith(b"%PDF"):
         raise SystemExit(f"{path} 不是 PDF 文件")
     b = {"month": ym, "pdf": pdf_url, "page": page, "charts": parse_pdf(data), "fetched_at": now.isoformat(timespec="seconds")}
