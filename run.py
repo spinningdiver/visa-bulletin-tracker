@@ -3,15 +3,19 @@
 本地运行：   python run.py
 CI 运行：     python run.py --ci        （有新公告或用表变化时写出 data/changes.md 供开 Issue 用）
 仅重建网页：  python run.py --rebuild   （不联网，改了 labels.yaml 或模板之后用）
+手动导入：    python run.py --ci --import <PDF 路径> <YYYY-MM> [PDF 网址]
+              （自动抓取失效时，把手动下载的公告 PDF 导入，照常比对并写通知）
 """
 
+import re
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 
 import requests
 
 import build
-from scraper import TemporarilyUnavailable, fetch_bulletin, fetch_uscis_charts
+from scraper import TemporarilyUnavailable, fetch_bulletin, fetch_uscis_charts, month_urls, parse_pdf
 
 # 通知里的顺序，与网页标签一致（scraper.CHARTS 是 PDF 里的顺序，不能动）
 CHARTS = ("family_filing", "family_final", "employment_filing", "employment_final")
@@ -158,19 +162,27 @@ def main() -> int:
 
     # 1. 新公告：从已有的最新一期往后逐月试，直到 404（尚未发布）。
     #    首次运行从上个月开始回填，保证网页一上来就有两期可比。
+    new_bulletins = []
+    if "--import" in sys.argv:
+        new_bulletins.append(import_pdf(sys.argv[sys.argv.index("--import") + 1 :], now))
+
     bulletins = build.load_bulletins()
     first_run = not bulletins
+    last = build.load_json("last_checked.json", {})
+    unreachable_since = last.get("unreachable_since")
     ym = add_month(bulletins[-1]["month"], 1) if bulletins else add_month(this_month, -1)
-    new_bulletins = []
+    if ym > add_month(this_month, 1):
+        unreachable_since = None  # 下一期还不到该出的时候，这一轮无需访问，旧记录作废
     while ym <= add_month(this_month, 1):
         print(f"查询 {ym} 公告 … ", end="", flush=True)
         try:
             b = fetch_bulletin(ym, session)  # 解析失败直接抛异常，让 CI 亮红，不发布错数据
         except TemporarilyUnavailable as exc:
-            # 不亮红：一天查四次，下一轮自然重试。长期访问不到时，
-            # 末尾「到了本月仍无本月公告」的检查会兜底告警
+            # 偶发的 403／超时下一轮自然重试；持续访问不到由第 5 步告警
             print(f"暂时访问不到（{exc}），下一轮再试")
+            unreachable_since = unreachable_since or now.isoformat(timespec="seconds")
             break
+        unreachable_since = None
         if b is None:
             print("尚未发布")
             break
@@ -207,6 +219,7 @@ def main() -> int:
             "checked_at": now.isoformat(timespec="seconds"),
             "latest": bulletins[-1]["month"] if bulletins else None,
             "new": [b["month"] for b in new_bulletins],
+            "unreachable_since": unreachable_since,
         },
     )
 
@@ -226,12 +239,43 @@ def main() -> int:
     else:
         print("\n无更新。")
 
-    # 5. 兜底告警：本月公告按惯例上月中旬就该出了。到了本月还没有，
-    #    多半是 PDF 地址规律变了，此时退出码非零让 CI 亮红、GitHub 发失败邮件
-    if not bulletins or bulletins[-1]["month"] < this_month:
-        print(f"\n!! 已到 {this_month}，仍未取到本月公告。请检查 PDF 地址规律是否变化：{build.BULLETINS}")
-        return 1
-    return 0
+    # 5. 告警：退出码非零让 CI 亮红、GitHub 发失败邮件。
+    #    2026-11 的教训：12 月 PDF 换了地址（旧地址 404），而 GitHub 服务器又一直 403，
+    #    系统把两者都当成「还没发布／暂时访问不到」，悄无声息地错过了一整期。
+    alarms = []
+    latest = bulletins[-1]["month"] if bulletins else ""
+    # USCIS 只会给已发布的公告指定用表，它都公布了而我们还没有，说明公告确实出了却没取到
+    announced = [m for m, d in uscis.items() if m > latest and "family" in d and "employment" in d]
+    if announced:
+        alarms.append(
+            f"USCIS 已公布 {'、'.join(sorted(announced))} 的 I-485 用表，说明该期公告已发布，但没有取到。"
+            "多半是 PDF 地址规律变了，或 GitHub 服务器被国务院网站拦截。"
+            "可下载 PDF 后用 python run.py --import <PDF 路径> <YYYY-MM> 手动导入。"
+        )
+    if unreachable_since and now - datetime.fromisoformat(unreachable_since) > timedelta(days=2):
+        alarms.append(f"自 {unreachable_since} 起持续访问不到国务院公告 PDF（403／超时），已超过两天。")
+    if not bulletins or latest < this_month:
+        alarms.append(f"已到 {this_month}，仍未取到本月公告。请检查 PDF 地址规律是否变化。")
+    for a in alarms:
+        print(f"\n!! {a}")
+    return 1 if alarms else 0
+
+
+def import_pdf(args: list[str], now: datetime) -> dict:
+    """手动导入一份下载好的公告 PDF：--import <PDF 路径> <YYYY-MM> [PDF 网址]。
+    自动抓取失效时的后备，导入后照常比对、生成网页、写通知。"""
+    if len(args) < 2 or not re.fullmatch(r"\d{4}-\d{2}", args[1]):
+        raise SystemExit("用法：python run.py [--ci] --import <PDF 路径> <YYYY-MM> [PDF 网址]")
+    path, ym = args[0], args[1]
+    pdf_default, page = month_urls(ym)
+    pdf_url = args[2] if len(args) > 2 and args[2].startswith("http") else pdf_default
+    data = Path(path).read_bytes()
+    if not data.startswith(b"%PDF"):
+        raise SystemExit(f"{path} 不是 PDF 文件")
+    b = {"month": ym, "pdf": pdf_url, "page": page, "charts": parse_pdf(data), "fetched_at": now.isoformat(timespec="seconds")}
+    build.save_bulletin(b)
+    print(f"已从 {path} 导入 {ym} 公告")
+    return b
 
 
 if __name__ == "__main__":
