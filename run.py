@@ -3,8 +3,8 @@
 本地运行：   python run.py
 CI 运行：     python run.py --ci        （有新公告或用表变化时写出 data/changes.md 供开 Issue 用）
 仅重建网页：  python run.py --rebuild   （不联网，改了 labels.yaml 或模板之后用）
-手动导入：    python run.py --ci --import <PDF 路径> <YYYY-MM> [PDF 网址]
-              （自动抓取失效时，把手动下载的公告 PDF 导入，照常比对并写通知）
+手动导入：    python run.py --import <PDF 路径或网址> <YYYY-MM> [PDF 网址]
+              （自动抓取失效时用。通知写进 data/outbox/，提交推送后由 GitHub 机器人开 Issue 发邮件）
 """
 
 import re
@@ -142,7 +142,18 @@ def write_changes_md(new: dict | None, prev: dict | None, uscis: dict, uscis_mon
     if new:
         lines.append(f"公告原文：{new['page']}　PDF：{new['pdf']}")
 
-    (build.DATA / "changes.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    notice_path().write_text("\n".join(lines), encoding="utf-8", newline="\n")
+
+
+def notice_path() -> Path:
+    """通知写到哪：CI 里写 data/changes.md，由工作流当场开 Issue；
+    本地手动导入时写进 data/outbox/，推送后由工作流以机器人身份开 Issue。
+    本地直接用 gh 开的 Issue 作者是仓库主人本人，GitHub 不给本人发邮件。"""
+    if "--import" in sys.argv:
+        outbox = build.DATA / "outbox"
+        outbox.mkdir(exist_ok=True)
+        return outbox / f"{datetime.now():%Y%m%d-%H%M%S}.md"
+    return build.DATA / "changes.md"
 
 
 # ---------- 主流程 ----------
@@ -258,7 +269,7 @@ def main() -> int:
             {"date": now.strftime("%Y-%m-%d"), "bulletin": notify_new and notify_new["month"], "uscis": uscis_changed},
         )
         build.save_json("history.json", history)
-        if ci:
+        if ci or "--import" in sys.argv:
             write_changes_md(notify_new, prev, uscis, [] if notify_new else uscis_changed)
         print(f"\n>> 有更新：{'新公告 ' + notify_new['month'] if notify_new else ''} {'USCIS 用表 ' + ','.join(uscis_changed) if uscis_changed else ''}")
     elif pending and pending["month"] != last.get("reminded"):
@@ -294,12 +305,12 @@ def write_reminder_md(p: dict) -> None:
         "或在本地运行",
         "",
         "```bash",
-        f"python run.py --ci --import {p['pdf'] or '<PDF 路径或网址>'} {p['month']}",
+        f"python run.py --import {p['pdf'] or '<PDF 路径或网址>'} {p['month']}",
         "```",
         "",
-        "导入后会照常更新网页，并另开一条排期更新的 Issue。",
+        "导入后提交并推送，GitHub 会以机器人身份另开一条排期更新的 Issue（会发邮件）。",
     ]
-    (build.DATA / "changes.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
+    notice_path().write_text("\n".join(lines), encoding="utf-8", newline="\n")
 
 
 def import_pdf(args: list[str], now: datetime) -> dict:
