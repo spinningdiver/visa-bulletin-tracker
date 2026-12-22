@@ -1,7 +1,9 @@
 {
- "checked_at": "2026-12-22T11:57:03-04:00",
- "latest": "2026-12",
- "new": [],
+ "checked_at": "2026-12-22T16:42:08-04:00",
+ "latest": "2027-01",
+ "new": [
+  "2027-01"
+ ],
  "pending": null,
  "reminded": null
 }
